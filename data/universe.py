@@ -3,16 +3,24 @@ Builds a universe of LSE-listed company tickers to scan, so --discover
 doesn't depend on a hand-maintained watchlist.
 
 Two sources for LIVE, fetchable tickers:
-  1. Wikipedia's FTSE 100 + FTSE 250 constituent tables (free, no API key,
-     ~350 companies). This is the default.
+  1. Wikipedia's FTSE 100 + FTSE 250 (+ optionally FTSE SmallCap) constituent
+     tables (free, no API key). FTSE 100+250 (~350 companies) is the
+     default; adding FTSE SmallCap (~180 more) gets close to the full
+     FTSE All-Share -- essentially all Main Market companies, free. This
+     does NOT include AIM-listed companies: no free, structured, Wikipedia-
+     style table of the ~700+ AIM constituents exists the way it does for
+     the FTSE indices, so AIM coverage isn't available through this source.
   2. Financial Modeling Prep's stock screener, filtered to the LSE exchange
-     (requires FMP_API_KEY). Broader coverage than the FTSE 350, and lets
-     us apply some filters (e.g. market cap) server-side before fetching
-     anything from yfinance -- worth using if you have a key.
+     (requires FMP_API_KEY). Broader coverage than the FTSE All-Share
+     (including AIM, in principle), and lets us apply some filters (e.g.
+     market cap) server-side before fetching anything from yfinance --
+     worth using if you have a key.
 
 Either way, the result is a plain {ticker: name} dict in the same shape
 `config.ALL_INSTRUMENTS` already uses, so it drops straight into the
-existing fetch/analysis pipeline.
+existing fetch/analysis pipeline. The Wikipedia source also returns a
+{ticker: index_label} membership map (e.g. "FTSE 100"), so callers can tag
+each row with which index it came from.
 
 A third, DIFFERENT-SHAPED source for company NAMES only (no tickers):
   3. Wikipedia's "Companies formerly listed on the London Stock Exchange"
@@ -36,7 +44,6 @@ import requests
 
 from config import BASE_DIR, FMP_API_KEY, FMP_BASE_URL
 
-UNIVERSE_CACHE_PATH = BASE_DIR / "data" / "universe_cache.json"
 UNIVERSE_CACHE_TTL_DAYS = 30  # constituent lists barely change; no need to re-scrape often
 
 DELISTED_CACHE_PATH = BASE_DIR / "data" / "delisted_cache.json"
@@ -44,10 +51,20 @@ DELISTED_CACHE_TTL_DAYS = 30
 
 WIKI_FTSE_100_URL = "https://en.wikipedia.org/wiki/FTSE_100_Index"
 WIKI_FTSE_250_URL = "https://en.wikipedia.org/wiki/FTSE_250_Index"
+WIKI_FTSE_SMALLCAP_URL = "https://en.wikipedia.org/wiki/FTSE_SmallCap_Index"
 WIKI_DELISTED_CATEGORY_URL = (
     "https://en.wikipedia.org/wiki/Category:"
     "Companies_formerly_listed_on_the_London_Stock_Exchange"
 )
+
+# Each FTSE index is fetched and cached independently (see _fetch_index_table),
+# so any combination of include_250/include_smallcap always reflects that
+# combination's own data -- never a blob cached under a different combination.
+INDEX_SOURCES = {
+    "FTSE 100": WIKI_FTSE_100_URL,
+    "FTSE 250": WIKI_FTSE_250_URL,
+    "FTSE SmallCap": WIKI_FTSE_SMALLCAP_URL,
+}
 
 # Wikimedia's bot-detection wants a genuinely descriptive User-Agent (see
 # https://meta.wikimedia.org/wiki/User-Agent_policy) -- a browser-spoofing
@@ -77,34 +94,13 @@ def to_yahoo_ticker(epic: str) -> str:
     return f"{epic}.L"
 
 
-def _read_cache(ignore_ttl: bool = False) -> dict | None:
-    if not UNIVERSE_CACHE_PATH.exists():
-        return None
-    try:
-        with open(UNIVERSE_CACHE_PATH) as f:
-            cached = json.load(f)
-        if not ignore_ttl:
-            age_days = (time.time() - cached["fetched_at"]) / 86400
-            if age_days > UNIVERSE_CACHE_TTL_DAYS:
-                return None
-        return cached["tickers"]
-    except Exception:
-        return None
-
-
-def _write_cache(tickers: dict) -> None:
-    UNIVERSE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(UNIVERSE_CACHE_PATH, "w") as f:
-        json.dump({"fetched_at": time.time(), "tickers": tickers}, f)
-
-
 def _read_json_cache(path: Path, ttl_days: float, ignore_ttl: bool = False):
     """Generic version of _read_cache, for caches that aren't the ticker
     universe (keyed under 'data' rather than 'tickers')."""
     if not path.exists():
         return None
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             cached = json.load(f)
         if not ignore_ttl:
             age_days = (time.time() - cached["fetched_at"]) / 86400
@@ -116,8 +112,9 @@ def _read_json_cache(path: Path, ttl_days: float, ignore_ttl: bool = False):
 
 
 def _write_json_cache(path: Path, data) -> None:
+    """Save `data` as JSON with the current time, so a later read can judge how old it is."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump({"fetched_at": time.time(), "data": data}, f)
 
 
@@ -135,6 +132,8 @@ def _scrape_wikipedia_table(url: str) -> dict:
         except requests.exceptions.HTTPError as e:
             last_error = e
             status = e.response.status_code if e.response is not None else None
+            # Retry only errors that tend to be temporary: blocked/rate-limited (403, 429) and server errors (5xx).
+            # Anything else (404, ...) is a real problem and is raised straight away.
             if status in (403, 429) or (status is not None and status >= 500):
                 if attempt < _MAX_RETRIES - 1:
                     wait = _RETRY_BACKOFF_SECONDS[attempt]
@@ -146,6 +145,7 @@ def _scrape_wikipedia_table(url: str) -> dict:
     else:
         raise last_error
 
+    # Wikipedia pages hold several tables; the constituents one is the table with Ticker and Company columns.
     tables = pd.read_html(io.StringIO(resp.text))
     ticker_table = None
     for table in tables:
@@ -170,65 +170,84 @@ def _scrape_wikipedia_table(url: str) -> dict:
     return result
 
 
-def fetch_ftse_universe(include_250: bool = True, use_cache: bool = True, force_refresh: bool = False) -> dict:
-    """FTSE 100 (+ optionally FTSE 250) constituents, scraped from Wikipedia.
-    Cached locally for UNIVERSE_CACHE_TTL_DAYS since this barely changes.
+def _index_cache_path(label: str) -> Path:
+    """Where the cached constituents of one index (e.g. 'FTSE 100') are stored."""
+    slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+    return BASE_DIR / "data" / f"universe_cache_{slug}.json"
 
-    Resilient to partial failure: if FTSE 100 succeeds but FTSE 250 doesn't
-    (or vice versa), returns what it has rather than losing everything. If
-    both fail outright, falls back to a stale cache if one exists, rather
-    than leaving --discover with nothing to scan.
-    """
+
+def _fetch_index_table(label: str, use_cache: bool = True, force_refresh: bool = False) -> dict:
+    """Fetches (or returns cached) constituents for a single FTSE index.
+    Returns {ticker: name}, or {} if it couldn't be fetched and no cache
+    exists. Each index is cached under its own file, so requesting a
+    different combination of indices (e.g. --discover-ftse100-only one run,
+    the default the next) never serves data cached under a different
+    combination -- a real bug in the original single-blob cache design."""
+    cache_path = _index_cache_path(label)
     if use_cache and not force_refresh:
-        cached = _read_cache()
+        cached = _read_json_cache(cache_path, UNIVERSE_CACHE_TTL_DAYS)
         if cached is not None:
             return cached
 
-    universe = {}
-    errors = []
-
-    print("Fetching FTSE 100 constituents from Wikipedia...")
+    print(f"Fetching {label} constituents from Wikipedia...")
     try:
-        universe.update(_scrape_wikipedia_table(WIKI_FTSE_100_URL))
+        result = _scrape_wikipedia_table(INDEX_SOURCES[label])
     except Exception as e:
-        errors.append(("FTSE 100", e))
-        print(f"  [warn] Couldn't fetch FTSE 100 constituents: {e}")
-
-    if include_250:
-        time.sleep(_REQUEST_DELAY_SECONDS)  # a small gap between requests, not a burst
-        print("Fetching FTSE 250 constituents from Wikipedia...")
-        try:
-            universe.update(_scrape_wikipedia_table(WIKI_FTSE_250_URL))
-        except Exception as e:
-            errors.append(("FTSE 250", e))
-            print(f"  [warn] Couldn't fetch FTSE 250 constituents: {e}")
-
-    if not universe:
-        # Total failure -- try a stale cache before giving up entirely.
-        stale = _read_cache(ignore_ttl=True)
-        if stale:
-            print("Wikipedia fetch failed completely; using a previously cached ticker "
-                  "list instead (may be out of date -- rerun with --discover-refresh-universe "
-                  "later to update it).")
+        print(f"  [warn] Couldn't fetch {label} constituents: {e}")
+        stale = _read_json_cache(cache_path, UNIVERSE_CACHE_TTL_DAYS, ignore_ttl=True)
+        if stale is not None:
+            print(f"  Using a previously cached {label} list instead (may be out of date -- "
+                  f"rerun with --discover-refresh-universe later to update it).")
             return stale
+        return {}
+
+    if use_cache:
+        _write_json_cache(cache_path, result)
+    return result
+
+
+def fetch_ftse_universe(include_250: bool = True, include_smallcap: bool = False,
+                         use_cache: bool = True, force_refresh: bool = False) -> tuple:
+    """FTSE 100 (+ optionally FTSE 250, + optionally FTSE SmallCap) constituents,
+    scraped from Wikipedia. Returns (tickers: {ticker: name}, membership:
+    {ticker: index_label}) -- e.g. membership['VOD.L'] == 'FTSE 100'.
+
+    Resilient to partial failure: if one index's page fails to fetch, the
+    others still come through (each is cached and fetched independently).
+    If every requested index fails outright, raises a clear error rather
+    than leaving --discover with nothing to scan.
+    """
+    # Which index pages to read, always FTSE 100 and optionally the two smaller indices.
+    labels = ["FTSE 100"]
+    if include_250:
+        labels.append("FTSE 250")
+    if include_smallcap:
+        labels.append("FTSE SmallCap")
+
+    tickers = {}
+    membership = {}
+    any_success = False
+
+    for i, label in enumerate(labels):
+        if i > 0:
+            time.sleep(_REQUEST_DELAY_SECONDS)  # a small gap between requests, not a burst
+        table = _fetch_index_table(label, use_cache=use_cache, force_refresh=force_refresh)
+        if table:
+            any_success = True
+        for ticker, name in table.items():
+            tickers[ticker] = name
+            membership[ticker] = label  # last-write-wins if ever listed in more than one
+
+    if not any_success:
         raise RuntimeError(
-            "Couldn't fetch the FTSE universe from Wikipedia and no cached copy exists. "
-            "This is usually Wikipedia's rate limiting, not a code problem -- wait a few "
-            "minutes and try again, or in the meantime try "
-            "'--discover --discover-ftse100-only' (one page instead of two), or "
-            "'--discover --discover-source fmp' if you have an FMP_API_KEY set."
+            f"Couldn't fetch any of {', '.join(labels)} from Wikipedia and no cached copy "
+            f"exists for any of them. This is usually Wikipedia's rate limiting, not a code "
+            f"problem -- wait a few minutes and try again, or in the meantime try "
+            f"'--discover --discover-ftse100-only' (fewer pages), or "
+            f"'--discover --discover-source fmp' if you have an FMP_API_KEY set."
         )
 
-    if errors and use_cache:
-        print(f"Note: proceeding with a partial universe ({len(universe)} companies) -- "
-              f"{', '.join(name for name, _ in errors)} couldn't be fetched this run.")
-
-    if use_cache and not errors:
-        # Only cache a complete result -- caching a partial list would silently
-        # shrink future runs until the next forced refresh.
-        _write_cache(universe)
-
-    return universe
+    return tickers, membership
 
 
 def fetch_fmp_universe(min_market_cap: float = None, limit: int = None) -> dict:
@@ -267,19 +286,27 @@ def fetch_fmp_universe(min_market_cap: float = None, limit: int = None) -> dict:
     return universe
 
 
-def get_universe(source: str = "wikipedia", include_250: bool = True, min_market_cap: float = None,
-                  limit: int = None, use_cache: bool = True, force_refresh: bool = False) -> dict:
-    """Single entry point used by main.py. source: 'wikipedia' or 'fmp'."""
+def get_universe(source: str = "wikipedia", include_250: bool = True, include_smallcap: bool = False,
+                  min_market_cap: float = None, limit: int = None, use_cache: bool = True,
+                  force_refresh: bool = False) -> tuple:
+    """Single entry point used by main.py. source: 'wikipedia' or 'fmp'.
+    Returns (tickers: {ticker: name}, membership: {ticker: index_label}).
+    membership is only populated for the 'wikipedia' source -- FMP's
+    screener isn't tied to a specific FTSE index, so it comes back empty."""
     if source == "fmp":
-        universe = fetch_fmp_universe(min_market_cap=min_market_cap, limit=limit)
-        if universe:
-            return universe
+        tickers = fetch_fmp_universe(min_market_cap=min_market_cap, limit=limit)
+        if tickers:
+            return tickers, {}
         print("Falling back to the Wikipedia FTSE universe...")
 
-    universe = fetch_ftse_universe(include_250=include_250, use_cache=use_cache, force_refresh=force_refresh)
+    tickers, membership = fetch_ftse_universe(
+        include_250=include_250, include_smallcap=include_smallcap,
+        use_cache=use_cache, force_refresh=force_refresh,
+    )
     if limit is not None:
-        universe = dict(list(universe.items())[:limit])
-    return universe
+        tickers = dict(list(tickers.items())[:limit])
+        membership = {t: membership[t] for t in tickers if t in membership}
+    return tickers, membership
 
 
 def _parse_wikipedia_category_page(html: str) -> tuple:

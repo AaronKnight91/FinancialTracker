@@ -50,8 +50,8 @@ import pandas as pd
 import yfinance as yf
 
 import data.cache as cache
-import data.storage as storage
 import data.dividends as dividends
+import data.storage as storage
 
 DEFAULT_MIN_MARKET_CAP = 100_000_000  # adapted "adequate size" floor, see module docstring
 MIN_CURRENT_RATIO = 2.0
@@ -101,6 +101,8 @@ def fetch_graham_raw(ticker: str) -> dict:
     }
 
     try:
+        # Balance sheet: the latest column is the most recent year. Row labels differ between Yahoo
+        # versions, so each item tries several names.
         bs = t.balance_sheet
         ca = _first_matching_row(bs, ["Current Assets", "Total Current Assets"])
         cl = _first_matching_row(bs, ["Current Liabilities", "Total Current Liabilities"])
@@ -118,6 +120,7 @@ def fetch_graham_raw(ticker: str) -> dict:
         print(f"  [warn] Graham balance sheet data unavailable for {ticker}: {e}")
 
     try:
+        # Income statement: net income and EPS per fiscal year (Yahoo gives roughly four years).
         fin = t.financials
         net_income = _first_matching_row(fin, ["Net Income", "Net Income Common Stockholders"])
         if net_income is not None:
@@ -131,6 +134,7 @@ def fetch_graham_raw(ticker: str) -> dict:
         print(f"  [warn] Graham income statement data unavailable for {ticker}: {e}")
 
     try:
+        # Only the years in which a dividend was paid are kept; evaluate_graham checks for gaps.
         div_records = dividends.get_dividend_history(ticker)
         raw["dividend_years"] = sorted({int(r["date"][:4]) for r in div_records})
     except Exception as e:
@@ -143,14 +147,19 @@ def evaluate_graham(fundamentals: dict, raw: dict, min_market_cap: float = DEFAU
     """Returns per-criterion True/False/None plus an overall score and verdict.
     None means "couldn't be evaluated from available data" and is excluded
     from scoring -- it is never treated as a pass."""
+    # Each criterion below is True (pass), False (fail) or None (not enough data). None is never
+    # counted as a pass or a fail.
     criteria = {}
 
     market_cap = fundamentals.get("market_cap")
+    # 1. Adequate size: market cap at or above the minimum (Graham wanted a large, established firm).
     criteria["adequate_size"] = None if pd.isna(market_cap) else market_cap >= min_market_cap
 
     current_ratio = raw.get("current_ratio")
     working_capital = raw.get("working_capital")
     long_term_debt = raw.get("long_term_debt")
+    # 2. Strong financial condition: current ratio >= MIN_CURRENT_RATIO, and long-term debt no more
+    # than working capital when both figures are known.
     if current_ratio is None:
         criteria["strong_financial_condition"] = None
     else:
@@ -159,11 +168,13 @@ def evaluate_graham(fundamentals: dict, raw: dict, min_market_cap: float = DEFAU
             ok = ok and (long_term_debt <= working_capital)
         criteria["strong_financial_condition"] = ok
 
+    # 3. Earnings stability: profit in every year we have data for.
     net_income_by_year = raw.get("net_income_by_year") or {}
     criteria["earnings_stability"] = None if not net_income_by_year else all(
         v > 0 for v in net_income_by_year.values()
     )
 
+    # 4. Dividend record: a payment in every calendar year from the first to the last seen.
     dividend_years = raw.get("dividend_years") or []
     if not dividend_years:
         criteria["dividend_record"] = False  # no dividend history at all = fails this one outright
@@ -171,6 +182,8 @@ def evaluate_graham(fundamentals: dict, raw: dict, min_market_cap: float = DEFAU
         span = max(dividend_years) - min(dividend_years) + 1
         criteria["dividend_record"] = len(dividend_years) >= span
 
+    # 5. Earnings growth: EPS (or net income if EPS is unavailable) up by at least MIN_EPS_GROWTH_PCT
+    # between the earliest and latest year available.
     eps_by_year = raw.get("eps_by_year") or {}
     growth_source = eps_by_year if len(eps_by_year) >= 2 else net_income_by_year
     if len(growth_source) < 2:
@@ -184,17 +197,21 @@ def evaluate_graham(fundamentals: dict, raw: dict, min_market_cap: float = DEFAU
         else:
             criteria["earnings_growth"] = None
 
+    # 6. Moderate P/E: positive and at or below MAX_PE (a negative P/E means losses, so it fails).
     pe = fundamentals.get("trailing_pe")
     criteria["moderate_pe"] = None if pd.isna(pe) else (0 < pe <= MAX_PE)
 
+    # 7. Moderate P/B: positive and at or below MAX_PB.
     pb = fundamentals.get("price_to_book")
     criteria["moderate_pb"] = None if pd.isna(pb) else (0 < pb <= MAX_PB)
 
+    # 8. Graham Number shortcut: P/E x P/B no higher than MAX_GRAHAM_NUMBER (22.5).
     if pd.notna(pe) and pd.notna(pb) and pe > 0 and pb > 0:
         criteria["graham_number"] = (pe * pb) <= MAX_GRAHAM_NUMBER
     else:
         criteria["graham_number"] = None
 
+    # Overall verdict: every criterion that could be evaluated must pass.
     evaluated = {k: v for k, v in criteria.items() if v is not None}
     passed = sum(1 for v in evaluated.values() if v)
     total_evaluated = len(evaluated)
@@ -225,6 +242,7 @@ def graham_screen(df: pd.DataFrame, use_cache: bool = True, min_market_cap: floa
         ticker = row["ticker"]
         asset_class = row.get("asset_class")
 
+        # The criteria only make sense for companies, so funds, ETFs and commodities get blanks.
         if asset_class != "company":
             score_col.append(None)
             passed_col.append(None)
@@ -232,6 +250,7 @@ def graham_screen(df: pd.DataFrame, use_cache: bool = True, min_market_cap: floa
                 detail_cols[name].append(None)
             continue
 
+        # The raw statements are cached separately from the ratios (same TTL), so a re-run is cheap.
         cache_key = f"graham:{ticker}"
         raw = cache.get(cache_key) if use_cache else None
         if raw is None:
@@ -247,6 +266,7 @@ def graham_screen(df: pd.DataFrame, use_cache: bool = True, min_market_cap: floa
         for name in CRITERIA_LABELS:
             detail_cols[name].append(result["criteria"].get(name))
 
+        # Save the verdict beside that day's snapshot so pass/fail history builds up over time.
         if persist and "run_date" in row and pd.notna(row.get("run_date")):
             storage.save_graham_result(
                 ticker, row["run_date"], score_col[-1], passed_col[-1]

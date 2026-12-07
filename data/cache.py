@@ -17,6 +17,7 @@ from config import CACHE_DB_PATH, CACHE_TTL_HOURS
 
 @contextmanager
 def _connect():
+    """Open the cache database, commit on success and always close the connection."""
     conn = sqlite3.connect(CACHE_DB_PATH)
     try:
         yield conn
@@ -26,6 +27,7 @@ def _connect():
 
 
 def init_cache():
+    """Create the cache table if it does not exist yet (safe to call every time)."""
     with _connect() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS fetch_cache (
@@ -57,6 +59,7 @@ def get(ticker: str) -> dict | None:
 
 
 def set(ticker: str, payload: dict) -> None:
+    """Store `payload` for `ticker`, stamped with the current time, replacing any earlier entry."""
     init_cache()
     with _connect() as conn:
         conn.execute(
@@ -67,6 +70,7 @@ def set(ticker: str, payload: dict) -> None:
 
 
 def clear() -> None:
+    """Delete every cached entry, forcing the next fetch of each ticker to go to the network."""
     init_cache()
     with _connect() as conn:
         conn.execute("DELETE FROM fetch_cache")

@@ -37,6 +37,11 @@ NUMERIC_FUNDAMENTAL_COLUMNS = [
 
 
 def build_dataframe(records: list) -> pd.DataFrame:
+    """Turn a list of fundamentals records into a frame with clean numeric columns.
+
+    Values that cannot be read as numbers become NaN, and percentage versions (`*_pct`) of the
+    fraction-valued columns (dividend yield, ROE, profit margin) are added for display.
+    """
     df = pd.DataFrame(records)
 
     for col in NUMERIC_FUNDAMENTAL_COLUMNS:
@@ -51,6 +56,10 @@ def build_dataframe(records: list) -> pd.DataFrame:
 
 
 def sort_dataframe(df: pd.DataFrame, sort_by: str = "pe") -> pd.DataFrame:
+    """Sort by a named column (see SORT_COLUMNS); unknown names are treated as column names.
+
+    Missing values always go last. If the column is absent the frame is returned unchanged.
+    """
     col = SORT_COLUMNS.get(sort_by, sort_by)
     if col not in df.columns:
         return df
@@ -72,12 +81,17 @@ def screen(df: pd.DataFrame, max_pe=None, min_dividend_yield=None, max_pb=None, 
     return out.reset_index(drop=True)
 
 
+# Symbols for the asset classes added alongside commodities/funds, which
+# aren't always GBP like the original LSE-only instrument lists.
+_CURRENCY_SYMBOLS = {"GBP": "£", "GBp": "£", "USD": "$", "EUR": "€"}
+
+
 def format_for_display(df: pd.DataFrame) -> pd.DataFrame:
     """Human-friendly subset/formatting for console output (tabulate)."""
     cols_order = [
         "ticker", "name", "asset_class", "trailing_pe", "forward_pe",
         "price_to_book", "dividend_yield_pct", "return_on_equity_pct",
-        "debt_to_equity", "market_cap", "source",
+        "debt_to_equity", "market_cap", "currency", "source",
     ]
     cols = [c for c in cols_order if c in df.columns]
     display_df = df[cols].copy()
@@ -86,6 +100,7 @@ def format_for_display(df: pd.DataFrame) -> pd.DataFrame:
         "trailing_pe": "P/E", "forward_pe": "Fwd P/E", "price_to_book": "P/B",
         "dividend_yield_pct": "Div Yield %", "return_on_equity_pct": "ROE %",
         "debt_to_equity": "D/E", "market_cap": "Market Cap", "asset_class": "Class",
+        "currency": "Ccy",
     }
     display_df = display_df.rename(columns=rename)
 
@@ -97,10 +112,20 @@ def format_for_display(df: pd.DataFrame) -> pd.DataFrame:
             # turns None into NaN, which .round() handles fine.
             display_df[col] = pd.to_numeric(display_df[col], errors="coerce").round(2)
     if "Market Cap" in display_df.columns:
-        display_df["Market Cap"] = display_df["Market Cap"].apply(
-            lambda x: f"£{x/1e9:.1f}B" if pd.notna(x) and x >= 1e9
-            else (f"£{x/1e6:.0f}M" if pd.notna(x) else None)
-        )
+        # Most instruments here are GBP-listed (LSE), but commodity futures and
+        # some funds report in USD/EUR -- use each row's own currency rather
+        # than assuming £ for everything.
+        ccy_col = display_df["Ccy"] if "Ccy" in display_df.columns else None
+
+        def _fmt_cap(row_idx):
+            """Format one row's market cap as e.g. "£1.2B" or "£350M", using that row's own currency symbol."""
+            x = display_df.loc[row_idx, "Market Cap"]
+            if pd.isna(x):
+                return None
+            symbol = _CURRENCY_SYMBOLS.get(ccy_col.loc[row_idx], "") if ccy_col is not None else "£"
+            return f"{symbol}{x/1e9:.1f}B" if x >= 1e9 else f"{symbol}{x/1e6:.0f}M"
+
+        display_df["Market Cap"] = [_fmt_cap(i) for i in display_df.index]
     return display_df
 
 
@@ -110,6 +135,12 @@ RETURN_WINDOWS = {"1m": 21, "3m": 63, "6m": 126, "1y": 252}  # approx trading da
 
 
 def trailing_returns(tickers: list = None) -> pd.DataFrame:
+    """Percentage price change over 1, 3, 6 and 12 months, from the stored price history.
+
+    One row per ticker (all stored tickers when `tickers` is None) with columns return_1m,
+    return_3m, return_6m and return_1y. A window is None if there are not enough stored
+    trading days to cover it. Windows are counted in trading days (see RETURN_WINDOWS).
+    """
     tickers = tickers or storage.all_price_tickers()
     rows = []
     for ticker in tickers:

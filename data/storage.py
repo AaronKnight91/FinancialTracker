@@ -17,6 +17,7 @@ from config import HISTORY_DB_PATH
 
 @contextmanager
 def _connect():
+    """Open the history database (creating its folder if needed), commit on success and always close it."""
     Path(HISTORY_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(HISTORY_DB_PATH)
     try:
@@ -27,6 +28,12 @@ def _connect():
 
 
 def init_db():
+    """Create every table in the history database if it is missing.
+
+    Tables: prices (daily OHLCV), snapshots (one fundamentals row per ticker per run date),
+    dividends (one row per ex-dividend date) and macro_indicators (Bank Rate, CPI, gilt yields).
+    Every reader and writer calls this first, so a brand-new database never raises "no such table".
+    """
     with _connect() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS prices (
@@ -69,11 +76,26 @@ def init_db():
                 PRIMARY KEY (ticker, ex_date)
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS macro_indicators (
+                indicator TEXT NOT NULL,
+                date TEXT NOT NULL,
+                value REAL,
+                source TEXT,
+                PRIMARY KEY (indicator, date)
+            )
+        """)
 
 
 def save_prices(ticker: str, df: pd.DataFrame) -> None:
+    """Upsert daily price rows for `ticker` from a yfinance history frame.
+
+    The frame is indexed by date with Open/High/Low/Close/Volume columns. Missing values are
+    stored as NULL. Re-running overwrites the same dates, so it is safe to repeat.
+    """
     if df is None or df.empty:
         return
+    init_db()
     rows = [
         (
             ticker,
@@ -95,6 +117,11 @@ def save_prices(ticker: str, df: pd.DataFrame) -> None:
 
 
 def save_snapshot(record: dict) -> None:
+    """Upsert one fundamentals snapshot, keyed by (ticker, run_date).
+
+    `record` maps column names to values; its keys must be columns of the snapshots table.
+    """
+    init_db()
     with _connect() as conn:
         cols = ", ".join(record.keys())
         placeholders = ", ".join("?" for _ in record)
@@ -119,6 +146,7 @@ def save_dividends(ticker: str, records: list) -> None:
     """records: [{date, amount, source}, ...] as returned by data/dividends.py."""
     if not records:
         return
+    init_db()
     rows = [(ticker, r["date"], r["amount"], r.get("source")) for r in records]
     with _connect() as conn:
         conn.executemany(
@@ -128,6 +156,8 @@ def save_dividends(ticker: str, records: list) -> None:
 
 
 def dividend_history(ticker: str) -> pd.DataFrame:
+    """All stored dividend payments for `ticker`, oldest first (empty frame if none)."""
+    init_db()  # reading before anything's been written should give an empty result, not an error
     with _connect() as conn:
         df = pd.read_sql_query(
             "SELECT * FROM dividends WHERE ticker = ? ORDER BY ex_date", conn, params=(ticker,)
@@ -136,6 +166,8 @@ def dividend_history(ticker: str) -> pd.DataFrame:
 
 
 def latest_snapshot() -> pd.DataFrame:
+    """The most recent snapshot row for every ticker, one row per ticker."""
+    init_db()  # reading before anything's been written should give an empty result, not an error
     query = """
         SELECT s.*
         FROM snapshots s
@@ -149,6 +181,8 @@ def latest_snapshot() -> pd.DataFrame:
 
 
 def price_history(ticker: str) -> pd.DataFrame:
+    """Stored daily prices for `ticker` as a frame indexed by a datetime `date`, oldest first."""
+    init_db()  # reading before anything's been written should give an empty result, not an error
     with _connect() as conn:
         df = pd.read_sql_query(
             "SELECT * FROM prices WHERE ticker = ? ORDER BY date", conn, params=(ticker,)
@@ -158,5 +192,59 @@ def price_history(ticker: str) -> pd.DataFrame:
 
 
 def all_price_tickers() -> list:
+    """Every ticker that has at least one stored price row."""
+    init_db()  # reading before anything's been written should give an empty result, not an error
     with _connect() as conn:
         return pd.read_sql_query("SELECT DISTINCT ticker FROM prices", conn)["ticker"].tolist()
+
+
+def save_macro_series(indicator: str, df: pd.DataFrame, source: str = None) -> None:
+    """df: columns ['date', 'value'], as returned by data/macro.py's fetchers.
+    Accumulates over time -- re-running --macro just upserts, it doesn't
+    wipe history, so this is safe to run on every monthly cron pass."""
+    if df is None or df.empty:
+        return
+    rows = [
+        (indicator, row["date"], None if pd.isna(row["value"]) else float(row["value"]), source)
+        for _, row in df.iterrows()
+    ]
+    init_db()
+    with _connect() as conn:
+        conn.executemany(
+            """INSERT OR REPLACE INTO macro_indicators (indicator, date, value, source)
+               VALUES (?, ?, ?, ?)""",
+            rows,
+        )
+
+
+def macro_history(indicator: str) -> pd.DataFrame:
+    """Stored history for one macro indicator as columns date, value, source, oldest first."""
+    init_db()
+    with _connect() as conn:
+        df = pd.read_sql_query(
+            "SELECT date, value, source FROM macro_indicators WHERE indicator = ? ORDER BY date",
+            conn, params=(indicator,),
+        )
+    return df
+
+
+def latest_macro_value(indicator: str) -> dict | None:
+    """The newest {date, value} stored for an indicator, or None if there is none."""
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT date, value FROM macro_indicators WHERE indicator = ? ORDER BY date DESC LIMIT 1",
+            (indicator,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"date": row[0], "value": row[1]}
+
+
+def all_macro_indicators() -> list:
+    """Names of every macro indicator that has stored data."""
+    init_db()
+    with _connect() as conn:
+        return pd.read_sql_query(
+            "SELECT DISTINCT indicator FROM macro_indicators", conn
+        )["indicator"].tolist()

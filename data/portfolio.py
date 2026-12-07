@@ -36,7 +36,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from config import HISTORY_DB_PATH
+import data.storage as storage
+from config import DEFAULT_BENCHMARK, HISTORY_DB_PATH
 from data.universe import to_yahoo_ticker
 
 # The columns Freetrade's transaction history export uses. Order doesn't
@@ -62,6 +63,7 @@ RATIOS_TABLE_COLUMNS = [
 
 
 def _snake_case(col: str) -> str:
+    """Convert a CSV column title such as "Buy / Sell" into a SQL-friendly name like "buy_sell"."""
     col = col.strip().lower()
     col = re.sub(r"[^a-z0-9]+", "_", col)
     return col.strip("_")
@@ -79,15 +81,18 @@ def sanitize_table_name(name: str) -> str:
 
 
 def transactions_table_name(portfolio_name: str) -> str:
+    """Name of the SQLite table holding a portfolio's imported transactions."""
     return f"portfolio_{sanitize_table_name(portfolio_name)}_transactions"
 
 
 def ratios_table_name(portfolio_name: str) -> str:
+    """Name of the SQLite table holding a portfolio's dated ratio snapshots."""
     return f"portfolio_{sanitize_table_name(portfolio_name)}_ratios"
 
 
 @contextmanager
 def _connect():
+    """Open the history database (creating its folder if needed), commit on success and always close it."""
     Path(HISTORY_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(HISTORY_DB_PATH)
     try:
@@ -108,7 +113,10 @@ def _row_hash(row: pd.Series) -> str:
 def read_freetrade_csv(path: str) -> pd.DataFrame:
     """Reads and validates a Freetrade transaction export, adding row_hash
     (for dedup) and source_file (for traceability) columns."""
-    df = pd.read_csv(path)
+    try:
+        df = pd.read_csv(path, encoding="utf-8-sig")   # utf-8-sig also drops the BOM Excel adds
+    except UnicodeDecodeError:
+        df = pd.read_csv(path, encoding="cp1252")      # a CSV re-saved by older Excel on Windows
 
     missing = [c for c in FREETRADE_COLUMNS if c not in df.columns]
     if missing:
@@ -124,6 +132,11 @@ def read_freetrade_csv(path: str) -> pd.DataFrame:
 
 
 def init_portfolio_tables(portfolio_name: str) -> None:
+    """Create a portfolio's transactions and ratios tables if they do not exist yet.
+
+    The transactions table has one TEXT column per Freetrade export column plus row_hash
+    (primary key, used to skip duplicate rows) and source_file.
+    """
     tx_table = transactions_table_name(portfolio_name)
     ratios_table = ratios_table_name(portfolio_name)
     with _connect() as conn:
@@ -169,6 +182,7 @@ def import_transactions(portfolio_name: str, csv_paths: list) -> dict:
 
     total_rows = 0
     inserted = 0
+    # Every table column, in order; row_hash is the primary key that makes re-imports idempotent.
     all_cols = ["row_hash", "source_file"] + [_snake_case(c) for c in FREETRADE_COLUMNS]
     col_list = ", ".join(f'"{c}"' for c in all_cols)
     placeholders = ", ".join("?" for _ in all_cols)
@@ -179,6 +193,7 @@ def import_transactions(portfolio_name: str, csv_paths: list) -> dict:
             total_rows += len(df)
             for _, row in df.iterrows():
                 values = [row.get(c) for c in all_cols]
+                # INSERT OR IGNORE: a row whose hash already exists is skipped (rowcount 0) instead of failing.
                 cur = conn.execute(
                     f'INSERT OR IGNORE INTO "{tx_table}" ({col_list}) VALUES ({placeholders})',
                     values,
@@ -215,6 +230,10 @@ def get_portfolio_tickers(portfolio_name: str) -> dict:
 
 
 def save_portfolio_ratios(portfolio_name: str, records: list) -> None:
+    """Upsert dated ratio snapshots for a portfolio, keyed by (ticker, run_date).
+
+    Only the columns in RATIOS_TABLE_COLUMNS are kept; anything else in a record is ignored.
+    """
     init_portfolio_tables(portfolio_name)
     ratios_table = ratios_table_name(portfolio_name)
     if not records:
@@ -245,6 +264,259 @@ def portfolio_ratios(portfolio_name: str) -> pd.DataFrame:
             return pd.read_sql_query(query, conn)
         except (sqlite3.OperationalError, pd.errors.DatabaseError):
             return pd.DataFrame()
+
+
+def ratios_history(portfolio_name: str) -> pd.DataFrame:
+    """Every stored ratios snapshot for this portfolio (not just the latest
+    per ticker) -- used to compare how a holding's fundamentals have moved
+    between runs (see analysis/signals.py). Needs at least two separate
+    run_dates per ticker to be useful for that; one-off imports only ever
+    produce one. Re-running --import-portfolio monthly (even pointed at the
+    same, already-imported export files -- new transaction rows aren't
+    required, just the ratios refresh at the end of that command) is what
+    actually builds this history up over time."""
+    ratios_table = ratios_table_name(portfolio_name)
+    with _connect() as conn:
+        try:
+            return pd.read_sql_query(f'SELECT * FROM "{ratios_table}" ORDER BY ticker, run_date', conn)
+        except (sqlite3.OperationalError, pd.errors.DatabaseError):
+            return pd.DataFrame()
+
+
+def _parse_float(x) -> float:
+    """Read a value as a float, treating anything unreadable (blank, None, text) as 0.0."""
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def net_holdings(portfolio_name: str) -> pd.DataFrame:
+    """Net quantity currently held per ticker, reconstructed from this
+    portfolio's own BUY/SELL order rows (quantity signed by the 'Buy / Sell'
+    column). Dividend/interest/top-up rows don't change share count, so
+    they're excluded here. Also returns net_invested (sum of buy amounts
+    minus sell proceeds -- a simple cost basis, not adjusted for FX or
+    stamp duty) and each ticker's first transaction date.
+
+    Caveat: a stock split would show up as a sudden, spurious jump in net
+    quantity unless the broker export itself reflects the post-split
+    quantity retroactively -- not accounted for here."""
+    tx_table = transactions_table_name(portfolio_name)
+    empty = pd.DataFrame(columns=["ticker", "net_quantity", "net_invested", "first_transaction"])
+    with _connect() as conn:
+        try:
+            df = pd.read_sql_query(
+                f'SELECT "ticker", "buy_sell", "quantity", "total_amount", "timestamp" '
+                f'FROM "{tx_table}" WHERE "type" = \'ORDER\' '
+                f"AND ticker IS NOT NULL AND TRIM(ticker) != ''",
+                conn,
+            )
+        except (sqlite3.OperationalError, pd.errors.DatabaseError):
+            return empty
+
+    if df.empty:
+        return empty
+
+    df["quantity"] = df["quantity"].apply(_parse_float)
+    df["total_amount"] = df["total_amount"].apply(_parse_float)
+    # Buys add, sells subtract; anything else (blank or unknown) is ignored.
+    sign = df["buy_sell"].fillna("").str.upper().map({"BUY": 1, "SELL": -1}).fillna(0)
+    df["signed_quantity"] = df["quantity"] * sign
+    df["signed_amount"] = df["total_amount"] * sign  # net cash committed: +buys, -sell proceeds
+    df["yahoo_ticker"] = df["ticker"].apply(to_yahoo_ticker)
+
+    grouped = df.groupby("yahoo_ticker").agg(
+        net_quantity=("signed_quantity", "sum"),
+        net_invested=("signed_amount", "sum"),
+        first_transaction=("timestamp", "min"),
+    ).reset_index().rename(columns={"yahoo_ticker": "ticker"})
+    grouped["first_transaction"] = pd.to_datetime(grouped["first_transaction"], errors="coerce")
+    return grouped
+
+
+_UK_TAX_YEAR_START = (4, 6)  # 6 April
+
+
+def _uk_tax_year(date: pd.Timestamp) -> str:
+    """e.g. '2024/25' for the UK tax year (6 Apr - 5 Apr) a date falls in."""
+    if (date.month, date.day) < _UK_TAX_YEAR_START:
+        start_year = date.year - 1
+    else:
+        start_year = date.year
+    return f"{start_year}/{str(start_year + 1)[-2:]}"
+
+
+def dividends_received(portfolio_name: str) -> pd.DataFrame:
+    """Actual dividend payments received into this portfolio, straight from
+    Freetrade's own DIVIDEND/SPECIAL_DIVIDEND export rows -- this is real
+    money paid in, not a generic per-share estimate (that's
+    projected_annual_income, below, which is a forward-looking guess)."""
+    tx_table = transactions_table_name(portfolio_name)
+    cols = ["ticker", "title", "timestamp", "amount", "tax_year"]
+    with _connect() as conn:
+        try:
+            df = pd.read_sql_query(
+                f'SELECT "ticker", "title", "timestamp", '
+                f'"dividend_net_distribution_amount" AS amount '
+                f'FROM "{tx_table}" WHERE "type" IN (\'DIVIDEND\', \'SPECIAL_DIVIDEND\')',
+                conn,
+            )
+        except (sqlite3.OperationalError, pd.errors.DatabaseError):
+            return pd.DataFrame(columns=cols)
+
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+
+    df["amount"] = df["amount"].apply(_parse_float)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["tax_year"] = df["timestamp"].apply(lambda d: _uk_tax_year(d) if pd.notna(d) else None)
+    df["ticker"] = df["ticker"].apply(to_yahoo_ticker)
+    return df.sort_values("timestamp").reset_index(drop=True)
+
+
+# Yahoo Finance quotes most LSE-listed instruments in pence ("GBp"), not
+# pounds -- so a raw close multiplied by a share count overstates the value
+# by 100x for those. Everything that turns a stored price into pounds goes
+# through latest_price_gbp() below so that's handled in one place.
+_PENCE_CODES = {"GBP": None, "GBp": 100.0, "GBX": 100.0, "GBx": 100.0}
+_FX_FOR = {"USD": "GBPUSD=X", "EUR": "GBPEUR=X"}
+
+
+def currency_map(portfolio_name: str) -> dict:
+    """ticker -> Yahoo's reported currency code (e.g. 'GBp', 'GBP', 'USD'),
+    from this portfolio's own stored ratios snapshots."""
+    ratios = portfolio_ratios(portfolio_name)
+    if ratios.empty or "currency" not in ratios.columns:
+        return {}
+    return {t: c for t, c in zip(ratios["ticker"], ratios["currency"], strict=True) if isinstance(c, str) and c.strip()}
+
+
+def latest_price_gbp(ticker: str, currency: str = None):
+    """Latest stored close converted to pounds per unit. Returns (price, note):
+    price is None when it can't be determined; note explains any assumption
+    or failure (None when there was nothing to flag)."""
+    hist = storage.price_history(ticker)["close"].dropna()
+    if hist.empty:
+        return None, "no stored price"
+    price = float(hist.iloc[-1])
+    cur = (currency or "").strip()
+    if cur in ("GBp", "GBX", "GBx"):
+        return price / 100.0, None
+    if cur == "GBP":
+        return price, None
+    if cur in _FX_FOR:
+        fx = storage.price_history(_FX_FOR[cur])["close"].dropna()
+        if fx.empty:
+            return None, f"priced in {cur} but no stored {_FX_FOR[cur]} rate (fetch --asset-class fx)"
+        return price / float(fx.iloc[-1]), None
+    if not cur:
+        if ticker.endswith(".L"):
+            return price / 100.0, "currency unknown -- assumed pence (Yahoo's usual for .L)"
+        return None, "currency unknown"
+    return None, f"unsupported currency {cur}"
+
+
+def projected_annual_income(portfolio_name: str) -> pd.DataFrame:
+    """Rough forward estimate per currently-held ticker: net quantity x
+    latest stored close price x current trailing dividend yield. This is a
+    projection from today's yield, not a promise -- yields and dividend
+    policies change, and it doesn't know about a cut/raise announced since
+    the last fetch. Compare against dividends_received() for what was
+    actually paid historically."""
+    cols = ["ticker", "net_quantity", "price", "dividend_yield_pct", "projected_annual_income"]
+    holdings = net_holdings(portfolio_name)
+    holdings = holdings[holdings["net_quantity"] > 1e-9]
+    if holdings.empty:
+        return pd.DataFrame(columns=cols)
+
+    ratios = portfolio_ratios(portfolio_name)
+    yield_map = dict(zip(ratios["ticker"], ratios["dividend_yield"], strict=True)) if not ratios.empty else {}
+
+    rows = []
+    cur_map = currency_map(portfolio_name)
+    for _, h in holdings.iterrows():
+        ticker = h["ticker"]
+        # Price in pounds (Yahoo quotes London shares in pence); None when no price is stored.
+        price, _note = latest_price_gbp(ticker, cur_map.get(ticker))
+        div_yield = yield_map.get(ticker)  # fraction, e.g. 0.045
+        projected = h["net_quantity"] * price * div_yield if price is not None and div_yield is not None else None
+        rows.append({
+            "ticker": ticker,
+            "net_quantity": round(h["net_quantity"], 4),
+            "price": round(price, 4) if price is not None else None,
+            "dividend_yield_pct": round(div_yield * 100, 2) if div_yield is not None else None,
+            "projected_annual_income": round(projected, 2) if projected is not None else None,
+        })
+    return pd.DataFrame(rows)
+
+
+def portfolio_performance(portfolio_name: str, benchmark_ticker: str = DEFAULT_BENCHMARK) -> dict:
+    """Compares this portfolio's simple return (current value vs net amount
+    invested) against a benchmark index's price return over the same
+    window, from this portfolio's first-ever transaction to today.
+
+    This is a money-multiple, NOT a time-weighted return: it doesn't correct
+    for *when* money went in, so a portfolio built up gradually (regular
+    top-ups) isn't directly comparable to a lump-sum benchmark return the
+    way a proper time-weighted calculation would be. Treat it as a rough
+    steer, not a precise performance attribution.
+
+    Requires price history already in data/market_data.db for both the held
+    tickers (populated by the normal watchlist/portfolio fetch) and the
+    benchmark (populated by fetching it at least once, e.g.
+    `--asset-class index`) -- tickers missing this are reported back rather
+    than silently dropped."""
+    holdings = net_holdings(portfolio_name)
+    if holdings.empty:
+        return {"error": f"No transactions found for portfolio '{portfolio_name}'."}
+
+    held = holdings[holdings["net_quantity"] > 1e-9]
+    current_value = 0.0
+    unpriced_tickers = []
+    cur_map = currency_map(portfolio_name)
+    for _, h in held.iterrows():
+        price, _note = latest_price_gbp(h["ticker"], cur_map.get(h["ticker"]))
+        if price is None:
+            unpriced_tickers.append(h["ticker"])
+            continue
+        current_value += price * h["net_quantity"]
+
+    net_invested = holdings["net_invested"].sum()
+    first_date = holdings["first_transaction"].min()
+
+    bench_hist = storage.price_history(benchmark_ticker)["close"].dropna()
+    bench_return, bench_start_date = None, None
+    if not bench_hist.empty and pd.notna(first_date):
+        # Transaction timestamps carry a time-of-day; daily price history is
+        # indexed at midnight. Normalize both to calendar dates before
+        # comparing, or a transaction made any time after 00:00 on its own
+        # first day would wrongly exclude that day's price point.
+        # Freetrade timestamps end in "Z" (timezone-aware) while the stored
+        # price index is timezone-naive; comparing the two raises a TypeError,
+        # so drop the timezone (keeping UTC wall-clock time) first.
+        first_ts = pd.Timestamp(first_date)
+        if first_ts.tzinfo is not None:
+            first_ts = first_ts.tz_convert("UTC").tz_localize(None)
+        first_date_normalized = first_ts.normalize()
+        bench_window = bench_hist[bench_hist.index >= first_date_normalized]
+        if not bench_window.empty:
+            bench_return = (bench_hist.iloc[-1] / bench_window.iloc[0] - 1) * 100
+            bench_start_date = bench_window.index[0].strftime("%Y-%m-%d")
+
+    portfolio_return = (current_value / net_invested - 1) * 100 if net_invested else None
+
+    return {
+        "portfolio_name": portfolio_name,
+        "first_transaction_date": first_date.strftime("%Y-%m-%d") if pd.notna(first_date) else None,
+        "net_invested": round(net_invested, 2),
+        "current_value": round(current_value, 2),
+        "portfolio_return_pct": round(portfolio_return, 2) if portfolio_return is not None else None,
+        "benchmark_ticker": benchmark_ticker,
+        "benchmark_return_pct": round(bench_return, 2) if bench_return is not None else None,
+        "benchmark_start_date": bench_start_date,
+        "unpriced_tickers": unpriced_tickers,
+    }
 
 
 def list_portfolios() -> list:

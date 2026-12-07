@@ -9,13 +9,17 @@ window don't re-hit either API, and are always persisted to the long-term
 history store (data/storage.py) regardless of cache hits.
 """
 import time
+from typing import TYPE_CHECKING
 
 import requests
 import yfinance as yf
 
-from config import FMP_API_KEY, FMP_BASE_URL, PRICE_HISTORY_PERIOD, asset_class_for
 import data.cache as cache
 import data.storage as storage
+from config import FMP_API_KEY, FMP_BASE_URL, PRICE_HISTORY_PERIOD, asset_class_for
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # Fields we care about, and how to read them out of each source's response shape.
 FUNDAMENTAL_FIELDS = [
@@ -26,6 +30,13 @@ FUNDAMENTAL_FIELDS = [
 
 
 def _fetch_yfinance(ticker: str) -> tuple[dict, "pd.DataFrame"]:
+    """Fetch price history and fundamentals for one ticker from Yahoo Finance.
+
+    Returns (fundamentals, history): a dict of the ratio fields in FUNDAMENTAL_FIELDS (None where
+    Yahoo has no value) and the daily price frame over PRICE_HISTORY_PERIOD. A failure of the
+    slower `.info` call is reported as a warning and leaves the fundamentals empty rather than
+    discarding the prices.
+    """
     t = yf.Ticker(ticker)
 
     hist = t.history(period=PRICE_HISTORY_PERIOD, auto_adjust=False)

@@ -22,13 +22,14 @@ import datetime as dt
 import requests
 import yfinance as yf
 
-from config import FMP_API_KEY, FMP_BASE_URL
 import data.cache as cache
+from config import FMP_API_KEY, FMP_BASE_URL
 
 MIN_YEARS_BEFORE_FALLBACK = 5  # if yfinance covers fewer distinct years than this, also try FMP
 
 
 def _distinct_years(records: list) -> int:
+    """Number of different calendar years that have at least one payment in `records`."""
     return len({r["date"][:4] for r in records})
 
 
