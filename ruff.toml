@@ -1,0 +1,23 @@
+# Linter settings (https://docs.astral.sh/ruff/). Run: ruff check .   Auto-fix: ruff check --fix .
+target-version = "py310"
+line-length = 120
+extend-exclude = ["venv", ".venv"]
+
+[lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes: unused imports/variables, undefined names
+    "I",        # import order
+    "B",        # likely bugs (flake8-bugbear)
+    "UP",       # modern syntax for the supported Python versions
+    "D1",       # every public module, class, function and method needs a docstring
+]
+ignore = [
+    "E501",     # long lines: the code and docs use some on purpose
+    "D105",     # __magic__ methods are described by Python itself
+    "D107",     # __init__ is covered by the class docstring
+    "E402",     # main.py runs the dependency check before its other imports, deliberately
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["B011", "B017", "B905", "E731", "D102", "D103"]   # short throwaway lambdas and zips are fine in tests
